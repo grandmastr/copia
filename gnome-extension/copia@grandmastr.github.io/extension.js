@@ -54,6 +54,11 @@ const CLIPBOARD = St.ClipboardType.CLIPBOARD;
 const DEFAULT_AUTOSYNC_LIMIT = 20 * 1024 * 1024;
 const DEFAULT_MAX_UPLOAD = 100 * 1024 * 1024;
 const RECENT_LIMIT = 8;
+// The server writes a ping on /events every 25s. If nothing arrives for this long the
+// connection is dead without having closed (network change, sleep), so reconnect.
+// Same limit as the Mac agent.
+const EVENTS_IDLE_TIMEOUT = 90; // seconds
+const WATCHDOG_INTERVAL = 15; // seconds
 // Clipboard owners that mark their content as secret (e.g. KeePassXC). Never upload these.
 const SECRET_HINTS = ['x-kde-passwordManagerHint'];
 const TEXT_TYPES = ['text/plain;charset=utf-8', 'UTF8_STRING', 'text/plain', 'STRING'];
@@ -219,6 +224,8 @@ class Copia {
         this._ignoreUntil = 0;    // ignore clipboard changes we cause ourselves
         this._debounceId = 0;
         this._sleepId = 0;
+        this._watchdogId = 0;
+        this._lastEventsData = 0; // monotonic µs of the last line read from /events
         this._connected = false;
         this._cancellable = new Gio.Cancellable();
         this._cacheDir = GLib.build_filenamev([GLib.get_user_cache_dir(), 'copia']);
@@ -251,7 +258,7 @@ class Copia {
         this._eventsCancellable?.cancel();
         if (this._ownerChangedId)
             this._selection.disconnect(this._ownerChangedId);
-        for (const id of [this._debounceId, this._sleepId]) {
+        for (const id of [this._debounceId, this._sleepId, this._watchdogId]) {
             if (id)
                 GLib.source_remove(id);
         }
@@ -296,10 +303,18 @@ class Copia {
         let backoff = 1;
         let firstConnect = true;
         while (this._running) {
-            this._eventsCancellable = new Gio.Cancellable();
+            const cancellable = new Gio.Cancellable();
+            this._eventsCancellable = cancellable;
+            let stalled = false;
+            this._startWatchdog(() => {
+                stalled = true;
+                log(`events: nothing received for ${EVENTS_IDLE_TIMEOUT}s, reconnecting`);
+                cancellable.cancel();
+                this._eventsSession.abort(); // close the dead socket, not just our read
+            });
             try {
                 const msg = this._message('GET', '/events');
-                const stream = await this._eventsSession.send_async(msg, GLib.PRIORITY_DEFAULT, this._eventsCancellable);
+                const stream = await this._eventsSession.send_async(msg, GLib.PRIORITY_DEFAULT, cancellable);
                 if (msg.get_status() !== 200)
                     throw new Error(`HTTP ${msg.get_status()}`);
                 backoff = 1;
@@ -308,9 +323,10 @@ class Copia {
                 let lines = [];
                 for (;;) {
                     // eslint-disable-next-line no-await-in-loop
-                    const line = await readLine(data, this._eventsCancellable);
+                    const line = await readLine(data, cancellable);
                     if (line === null)
                         break; // server closed the stream
+                    this._lastEventsData = GLib.get_monotonic_time();
                     if (line === '') {
                         if (lines.length)
                             this._onEvent(event, lines.join('\n'), firstConnect);
@@ -331,14 +347,41 @@ class Copia {
                     }
                 }
             } catch (e) {
-                if (!this._running || isCancelled(e))
+                // A watchdog cancel means "reconnect"; any other cancel means we're shutting down.
+                if (!this._running || (isCancelled(e) && !stalled))
                     return;
-                log(`events: ${e.message}`);
+                if (!stalled)
+                    log(`events: ${e.message}`);
+            } finally {
+                this._stopWatchdog();
             }
+            if (!this._running)
+                return;
             this._setConnected(false, `Not connected — retrying in ${backoff}s`);
             // eslint-disable-next-line no-await-in-loop
             await this._sleep(backoff);
             backoff = Math.min(backoff * 2, 30);
+        }
+    }
+
+    // Calls onStall once if /events delivers nothing for EVENTS_IDLE_TIMEOUT seconds.
+    // Covers both a hung connect and a stream that went quiet.
+    _startWatchdog(onStall) {
+        this._stopWatchdog();
+        this._lastEventsData = GLib.get_monotonic_time();
+        this._watchdogId = GLib.timeout_add_seconds(GLib.PRIORITY_DEFAULT, WATCHDOG_INTERVAL, () => {
+            if (GLib.get_monotonic_time() - this._lastEventsData < EVENTS_IDLE_TIMEOUT * 1e6)
+                return GLib.SOURCE_CONTINUE;
+            this._watchdogId = 0;
+            onStall();
+            return GLib.SOURCE_REMOVE;
+        });
+    }
+
+    _stopWatchdog() {
+        if (this._watchdogId) {
+            GLib.source_remove(this._watchdogId);
+            this._watchdogId = 0;
         }
     }
 
